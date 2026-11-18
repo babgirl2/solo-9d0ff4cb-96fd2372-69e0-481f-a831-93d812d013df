@@ -35,6 +35,9 @@ SLAVE_PORT = int(os.environ.get("SLAVE_PORT", "18081"))
 SLAVE_DNS_PORT = int(os.environ.get("SLAVE_DNS_PORT", "15353"))
 SLAVE2_PORT = int(os.environ.get("SLAVE2_PORT", "18082"))
 SLAVE2_DNS_PORT = int(os.environ.get("SLAVE2_DNS_PORT", "15354"))
+SLAVE3_PORT = int(os.environ.get("SLAVE3_PORT", "18083"))
+SLAVE3_DNS_PORT = int(os.environ.get("SLAVE3_DNS_PORT", "15355"))
+LEGACY_PORT = int(os.environ.get("LEGACY_PORT", "18084"))
 
 MASTER = f"http://127.0.0.1:{MASTER_PORT}"
 SLAVE = f"http://127.0.0.1:{SLAVE_PORT}"
@@ -101,6 +104,8 @@ def dns_query(name: str, qtype: int, port: int, timeout: float = 3.0) -> dict:
             off += rdlen
             if rtype == dnsproto.QTYPE_A:
                 val = ".".join(str(b) for b in data[rdata_off:rdata_off + rdlen])
+            elif rtype == dnsproto.QTYPE_NS:
+                val, _ = dnsproto.parse_name(data, rdata_off)
             elif rtype == dnsproto.QTYPE_SOA:
                 mname, p = dnsproto.parse_name(data, rdata_off)
                 rname2, p = dnsproto.parse_name(data, p)
@@ -114,8 +119,9 @@ def dns_query(name: str, qtype: int, port: int, timeout: float = 3.0) -> dict:
 
     answers, off = parse_rrs(an, off)
     authority, off = parse_rrs(ns, off)
+    additional, _ = parse_rrs(_ar, off)
     return {"xid": rxid, "rcode": flags & 0xF, "aa": bool(flags & dnsproto.FLAG_AA),
-            "answers": answers, "authority": authority}
+            "answers": answers, "authority": authority, "additional": additional}
 
 
 class Node:
@@ -154,6 +160,59 @@ def wait_http(url: str, node: Node, timeout: float = 20.0) -> bool:
             return True
         time.sleep(0.25)
     return False
+
+
+class LegacySnapshotServer:
+    """Serves a snapshot in the pre-delegation format (no 'delegations' key)."""
+
+    def __init__(self, port: int, logdir: str):
+        self.port = port
+        self.log = open(os.path.join(logdir, "legacy.log"), "ab")
+        self.proc = None
+
+    def start(self):
+        script = (
+            "import hashlib, json\n"
+            "from http.server import BaseHTTPRequestHandler, HTTPServer\n"
+            "payload = {\n"
+            "  'zone': 'lab.test', 'serial': 4242,\n"
+            "  'soa': {'mname': 'ns1.lab.test.', 'rname': 'hostmaster.lab.test.',\n"
+            "          'refresh': 7200, 'retry': 3600, 'expire': 1209600,\n"
+            "          'minimum': 300, 'serial': 4242},\n"
+            "  'records': [{'name': 'legacy.lab.test', 'ip': '10.5.5.5', 'ttl': 120}],\n"
+            "}\n"
+            "assert 'delegations' not in payload\n"
+            "snap = dict(payload)\n"
+            "snap['sha256'] = hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()\n"
+            "body = json.dumps(snap).encode()\n"
+            "class H(BaseHTTPRequestHandler):\n"
+            "    def do_GET(self):\n"
+            "        self.send_response(200)\n"
+            "        self.send_header('Content-Type', 'application/json')\n"
+            "        self.end_headers(); self.wfile.write(body)\n"
+            "    def log_message(self, *a): pass\n"
+            f"HTTPServer(('127.0.0.1', {self.port}), H).serve_forever()\n"
+        )
+        self.proc = subprocess.Popen(
+            [PYBIN, "-c", script],
+            cwd=REPO, env={**os.environ}, stdout=self.log, stderr=subprocess.STDOUT,
+        )
+        deadline = time.time() + 10
+        while time.time() < deadline and self.proc.poll() is None:
+            st, _ = http("GET", f"http://127.0.0.1:{self.port}/zone/snapshot", timeout=2)
+            if st == 200:
+                return
+            time.sleep(0.2)
+        raise RuntimeError("legacy snapshot server did not start")
+
+    def stop(self):
+        if self.proc and self.proc.poll() is None:
+            self.proc.terminate()
+            try:
+                self.proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                self.proc.kill()
+        self.log.close()
 
 
 # --------------------------------------------------------------------------
@@ -351,7 +410,8 @@ def main() -> int:
         print("\n== 10. /docs usable; recovery when master returns ==")
         master.start()
         assert wait_http(f"{MASTER}/zone/serial", master), "master did not restart"
-        for base, paths in ((MASTER, ("/records", "/records/bulk", "/zone/serial", "/zone/snapshot")),
+        for base, paths in ((MASTER, ("/records", "/records/bulk", "/zone/serial",
+                                      "/zone/snapshot", "/delegations")),
                             (SLAVE, ("/sync", "/status"))):
             st, _ = http("GET", f"{base}/docs")
             check(f"/docs reachable on {base}", st == 200)
@@ -364,6 +424,274 @@ def main() -> int:
         check("sync recovers after master returns", st == 200 and body.get("serial") == new_serial, f"got {st} {body}")
         r = dns_query("back.lab.test", dnsproto.QTYPE_A, SLAVE_DNS_PORT)
         check("new record served after recovery", any(a["value"] == "10.7.7.7" for a in r["answers"]), json.dumps(r))
+
+        # ---- 11. subzone delegation: conflicts, referral, revoke, interleave -
+        print("\n== 11. bench.lab.test delegation ==")
+        st, body = http("POST", f"{MASTER}/records/bulk", {"records": [
+            {"name": "host1.lab.test", "ip": "10.0.0.1"},
+            {"name": "bench.lab.test", "ip": "10.0.0.99"},   # cut itself
+            {"name": "printer.bench.lab.test", "ip": "10.0.0.55"},  # beneath cut
+        ]})
+        check("bulk with bench names accepted before delegation", st == 200, f"got {st} {body}")
+        serial_before = body.get("serial")
+
+        # 11a. delegation cannot coexist with plain A records at/beneath cut
+        st, body = http("PUT", f"{MASTER}/delegations/bench.lab.test", {
+            "ns": ["ns1.bench.lab.test", "ns2.example.org"],
+            "glue": [{"name": "ns1.bench.lab.test", "ip": "10.9.0.1"}],
+        })
+        check("delegation rejected while conflicting A records exist (409)",
+              st == 409, f"got {st} {body}")
+        st, ser = http("GET", f"{MASTER}/zone/serial")
+        check("serial unchanged after failed delegation publish", ser.get("serial") == serial_before,
+              f"{ser} vs {serial_before}")
+
+        st, body = http("DELETE", f"{MASTER}/records/printer.bench.lab.test")
+        check("delete printer A ok", st == 200, f"got {st} {body}")
+        st, body = http("PUT", f"{MASTER}/delegations/bench.lab.test", {
+            "ns": ["ns1.bench.lab.test"], "glue": [],
+        })
+        check("delegation without glue for in-bailiwick NS rejected (400)",
+              st == 400, f"got {st} {body}")
+        st, body = http("PUT", f"{MASTER}/delegations/bench.lab.test", {
+            "ns": ["ns2.example.org"], "glue": [],
+        })
+        check("delegation with no in-bailiwick NS rejected (400)",
+              st == 400, f"got {st} {body}")
+        st, ser = http("GET", f"{MASTER}/zone/serial")
+        check("serial unchanged after validation failures", ser.get("serial") == serial_before + 1,
+              f"{ser}")
+
+        st, body = http("DELETE", f"{MASTER}/records/bench.lab.test")
+        check("delete cut A ok", st == 200, f"got {st} {body}")
+        st, body = http("PUT", f"{MASTER}/delegations/bench.lab.test", {
+            "ns": ["ns1.bench.lab.test", "ns2.example.org"],
+            "glue": [{"name": "ns1.bench.lab.test", "ip": "10.9.0.1", "ttl": 600}],
+        })
+        deleg_serial = body.get("serial")
+        check("delegation published once conflicts removed", st == 200 and isinstance(deleg_serial, int),
+              f"got {st} {body}")
+        st, body = http("GET", f"{MASTER}/delegations")
+        cuts = [d["cut"] for d in body.get("delegations", [])]
+        check("delegation listed with serial", st == 200 and cuts == ["bench.lab.test"], json.dumps(body))
+
+        # 11b. A writes (single + bulk) can never bypass the constraint
+        st, body = http("PUT", f"{MASTER}/records/bench.lab.test", {"ip": "1.2.3.4"})
+        check("A at cut blocked while delegated (409)", st == 409, f"got {st} {body}")
+        st, body = http("PUT", f"{MASTER}/records/dev.bench.lab.test", {"ip": "1.2.3.4"})
+        check("A beneath cut blocked while delegated (409)", st == 409, f"got {st} {body}")
+        st, body = http("POST", f"{MASTER}/records/bulk", {"records": [
+            {"name": "host1.lab.test", "ip": "10.0.0.1"},
+            {"name": "x.bench.lab.test", "ip": "1.2.3.4"},
+        ]})
+        check("bulk replace with cut name blocked (409), whole batch rejected",
+              st == 409, f"got {st} {body}")
+        st, ser = http("GET", f"{MASTER}/zone/serial")
+        check("serial unchanged after blocked A writes", ser.get("serial") == deleg_serial, f"{ser}")
+        st, body = http("PUT", f"{MASTER}/delegations/sub.bench.lab.test", {
+            "ns": ["x.sub.bench.lab.test"],
+            "glue": [{"name": "x.sub.bench.lab.test", "ip": "10.9.1.1"}],
+        })
+        check("nested delegation rejected (409)", st == 409, f"got {st} {body}")
+        st, body = http("PUT", f"{MASTER}/delegations/lab.test", {
+            "ns": ["ns1.bench.lab.test"],
+            "glue": [{"name": "ns1.bench.lab.test", "ip": "10.9.0.1"}],
+        })
+        check("apex delegation rejected (400)", st == 400, f"got {st} {body}")
+
+        # 11c. sync -> referral on UDP, no parent A / NXDOMAIN, rest normal
+        st, body = http("POST", f"{SLAVE}/sync", {})
+        check("slave synced delegated version", st == 200 and body.get("serial") == deleg_serial,
+              f"got {st} {body}")
+        st, szone = http("GET", f"{SLAVE}/zone")
+        check("slave /zone exposes the delegation",
+              [d["cut"] for d in szone.get("delegations", [])] == ["bench.lab.test"], json.dumps(szone)[:300])
+
+        def expect_referral(qname: str, qtype: int):
+            r = dns_query(qname, qtype, SLAVE_DNS_PORT)
+            ns_vals = [a["value"] for a in r["authority"] if a["type"] == dnsproto.QTYPE_NS]
+            glue = [a for a in r["additional"] if a["type"] == dnsproto.QTYPE_A]
+            ok = (
+                r["rcode"] == 0 and r["aa"] is False and not r["answers"]
+                and ns_vals == ["ns1.bench.lab.test", "ns2.example.org"]
+                and [g["value"] for g in glue] == ["10.9.0.1"]
+                and all(a["name"] == "bench.lab.test" for a in r["authority"])
+            )
+            return ok, r
+
+        for qn in ("bench.lab.test", "device.bench.lab.test", "a.b.c.bench.lab.test"):
+            ok, r = expect_referral(qn, dnsproto.QTYPE_A)
+            check(f"referral (NS+glue, non-AA) for {qn} A", ok, json.dumps(r))
+        ok, r = expect_referral("bench.lab.test", dnsproto.QTYPE_NS)
+        check("referral for NS query at cut as well", ok, json.dumps(r))
+        ok, r = expect_referral("bench.lab.test", dnsproto.QTYPE_SOA)
+        check("SOA query at cut is also referred (no parent SOA answer)", ok, json.dumps(r))
+
+        r = dns_query("host1.lab.test", dnsproto.QTYPE_A, SLAVE_DNS_PORT)
+        check("other parent names still answer A authoritatively",
+              r["rcode"] == 0 and r["aa"] and any(a["value"] == "10.0.0.1" for a in r["answers"]),
+              json.dumps(r))
+        r = dns_query("nosuch.lab.test", dnsproto.QTYPE_A, SLAVE_DNS_PORT)
+        check("other missing parent names still NXDOMAIN",
+              r["rcode"] == dnsproto.RCODE_NXDOMAIN
+              and r["authority"][0]["value"]["serial"] == deleg_serial, json.dumps(r))
+
+        # 11d. replace delegation in place; referral content follows the version
+        st, body = http("PUT", f"{MASTER}/delegations/bench.lab.test", {
+            "ns": ["ns1.bench.lab.test"],
+            "glue": [{"name": "ns1.bench.lab.test", "ip": "10.9.0.2"}],
+        })
+        repl_serial = body.get("serial")
+        check("delegation replacement published", st == 200 and repl_serial > deleg_serial, f"got {st} {body}")
+        st, body = http("POST", f"{SLAVE}/sync", {})
+        check("slave synced replacement", st == 200 and body.get("serial") == repl_serial, f"got {st} {body}")
+        ok, r = expect_referral("bench.lab.test", dnsproto.QTYPE_A)
+        # expect_referral hard-codes the two-NS shape; check new shape explicitly
+        ns_vals = [a["value"] for a in r["authority"] if a["type"] == dnsproto.QTYPE_NS]
+        glue_vals = [a["value"] for a in r["additional"] if a["type"] == dnsproto.QTYPE_A]
+        check("replacement referral: single NS + new glue, same-version answer",
+              r["rcode"] == 0 and not r["aa"] and ns_vals == ["ns1.bench.lab.test"]
+              and glue_vals == ["10.9.0.2"]
+              and r["authority"][0]["ttl"] == r["additional"][0]["ttl"], json.dumps(r))
+
+        # 11e. revoke -> cut falls back to normal parent behavior
+        st, body = http("DELETE", f"{MASTER}/delegations/bench.lab.test")
+        rev_serial = body.get("serial")
+        check("delegation revoked with new serial", st == 200 and rev_serial > repl_serial, f"got {st} {body}")
+        st, body = http("POST", f"{SLAVE}/sync", {})
+        check("slave synced revocation", st == 200 and body.get("serial") == rev_serial, f"got {st} {body}")
+        r = dns_query("bench.lab.test", dnsproto.QTYPE_A, SLAVE_DNS_PORT)
+        check("after revoke: cut name is NXDOMAIN again (no referral)",
+              r["rcode"] == dnsproto.RCODE_NXDOMAIN
+              and all(a["type"] == dnsproto.QTYPE_SOA for a in r["authority"])
+              and not r["additional"], json.dumps(r))
+        r = dns_query("device.bench.lab.test", dnsproto.QTYPE_A, SLAVE_DNS_PORT)
+        check("after revoke: names beneath cut are NXDOMAIN again",
+              r["rcode"] == dnsproto.RCODE_NXDOMAIN, json.dumps(r))
+        st, body = http("PUT", f"{MASTER}/records/bench.lab.test", {"ip": "10.0.0.99"})
+        check("A write at cut allowed again after revoke", st == 200, f"got {st} {body}")
+
+        # 11f. publish delegation again and storm publishes/syncs: every served
+        #      version must be internally consistent (referral/address/SOA same)
+        st, body = http("DELETE", f"{MASTER}/records/bench.lab.test")
+        check("cleanup A before re-delegation", st == 200, f"got {st} {body}")
+        st, body = http("PUT", f"{MASTER}/delegations/bench.lab.test", {
+            "ns": ["ns1.bench.lab.test", "ns2.example.org"],
+            "glue": [{"name": "ns1.bench.lab.test", "ip": "10.9.0.1"}],
+        })
+        check("re-publish delegation for interleaving test", st == 200, f"got {st} {body}")
+        st, body = http("POST", f"{SLAVE}/sync", {})
+        check("slave on delegated version before storm", st == 200, f"got {st} {body}")
+
+        stop = threading.Event()
+        violations: list[str] = []
+        observed_serials: list[int] = []
+        io_errors: list[str] = []
+
+        def deleg_writer():
+            for i in range(8):
+                # alternate glue address replacement (keeps the same cut/NS)
+                st0, b0 = http("PUT", f"{MASTER}/delegations/bench.lab.test", {
+                    "ns": ["ns1.bench.lab.test", "ns2.example.org"],
+                    "glue": [{"name": "ns1.bench.lab.test", "ip": f"10.9.{i}.1"}],
+                })
+                if st0 != 200:
+                    io_errors.append(f"deleg write {i}: {st0} {b0}")
+                # ordinary parent A writes must keep succeeding
+                st1, b1 = http("PUT", f"{MASTER}/records/w{i}.lab.test", {"ip": f"10.2.{i}.1"})
+                if st1 != 200:
+                    io_errors.append(f"a write {i}: {st1} {b1}")
+                time.sleep(0.02)
+
+        def consistency_probe():
+            while not stop.is_set():
+                r_ref = dns_query("bench.lab.test", dnsproto.QTYPE_A, SLAVE_DNS_PORT)
+                r_soa = dns_query("lab.test", dnsproto.QTYPE_SOA, SLAVE_DNS_PORT)
+                r_a = dns_query("host1.lab.test", dnsproto.QTYPE_A, SLAVE_DNS_PORT)
+                # referral must always be a complete shape or no delegation yet
+                ns_vals = [a["value"] for a in r_ref["authority"] if a["type"] == dnsproto.QTYPE_NS]
+                glue_vals = [a["value"] for a in r_ref["additional"] if a["type"] == dnsproto.QTYPE_A]
+                if r_ref["rcode"] != 0 or r_ref["aa"] or r_ref["answers"]:
+                    violations.append(f"referral shape: {json.dumps(r_ref)[:160]}")
+                elif ns_vals != ["ns1.bench.lab.test", "ns2.example.org"] or len(glue_vals) != 1:
+                    violations.append(f"referral content: {ns_vals} {glue_vals}")
+                # the NXDOMAIN SOA and the apex SOA must be the same single version
+                r_nx = dns_query("nosuch.lab.test", dnsproto.QTYPE_A, SLAVE_DNS_PORT)
+                soa1 = r_soa["answers"][0]["value"]["serial"] if r_soa["answers"] else None
+                soa2 = r_nx["authority"][0]["value"]["serial"] if r_nx["authority"] else None
+                if soa1 != soa2:
+                    violations.append(f"SOA serial split: apex={soa1} nxdomain={soa2}")
+                if r_a["rcode"] != 0 or not r_a["aa"]:
+                    violations.append(f"parent A regressed: {json.dumps(r_a)[:160]}")
+                st2, b2 = http("GET", f"{SLAVE}/status")
+                if st2 == 200 and b2.get("serial") is not None:
+                    observed_serials.append(b2["serial"])
+                time.sleep(0.005)
+
+        threads = [threading.Thread(target=deleg_writer)] + [
+            threading.Thread(target=consistency_probe) for _ in range(2)
+        ]
+        for t in threads:
+            t.start()
+        threads[0].join()
+        time.sleep(0.5)
+        stop.set()
+        for t in threads[1:]:
+            t.join()
+        check("no failed writes during delegation storm", not io_errors, "; ".join(io_errors[:3]))
+        check("every observed version internally consistent (referral+glue+SOA same version)",
+              not violations, "; ".join(violations[:3]))
+        check("served serial monotonic across interleaved publish/sync",
+              all(a <= b for a, b in zip(observed_serials, observed_serials[1:])),
+              f"{observed_serials[:15]}")
+        st, mser = http("GET", f"{MASTER}/zone/serial")
+        st, body = http("POST", f"{SLAVE}/sync", {})
+        check("final convergence after storm", st == 200 and body.get("serial") == mser.get("serial"),
+              f"got {st} {body}, master {mser}")
+        st, snap = http("GET", f"{MASTER}/zone/snapshot")
+        st, szone = http("GET", f"{SLAVE}/zone")
+        master_cuts = sorted(d["cut"] for d in snap.get("delegations", []))
+        slave_cuts = sorted(d["cut"] for d in szone.get("delegations", []))
+        check("delegation set matches master at converged serial",
+              snap.get("serial") == szone.get("serial") and master_cuts == slave_cuts,
+              f"{master_cuts} vs {slave_cuts}")
+        r = dns_query("bench.lab.test", dnsproto.QTYPE_A, SLAVE_DNS_PORT)
+        check("final served glue is the last published version",
+              [a["value"] for a in r["additional"] if a["type"] == dnsproto.QTYPE_A] == ["10.9.7.1"],
+              json.dumps(r))
+
+        # ---- 12. old-format snapshot (no "delegations" key) still syncs ------
+        print("\n== 12. legacy snapshot without delegations key ==")
+        legacy = LegacySnapshotServer(LEGACY_PORT, tmp)
+        legacy.start()
+        try:
+            slave3 = Node("slave3", "dnslab.slave_app:app", SLAVE3_PORT, {
+                "SLAVE_DB": os.path.join(tmp, "slave3.db"),
+                "MASTER_URL": MASTER,
+                "DNS_PORT": str(SLAVE3_DNS_PORT),
+                "SYNC_INTERVAL": "0",
+            }, tmp)
+            try:
+                slave3.start()
+                assert wait_http(f"http://127.0.0.1:{SLAVE3_PORT}/status", slave3), "slave3 did not start"
+                st, body = http("POST", f"http://127.0.0.1:{SLAVE3_PORT}/sync",
+                                {"url": f"http://127.0.0.1:{LEGACY_PORT}/zone/snapshot"})
+                check("legacy snapshot applied", st == 200 and body.get("applied") is True
+                      and body.get("serial") == 4242, f"got {st} {body}")
+                st, body = http("GET", f"http://127.0.0.1:{SLAVE3_PORT}/zone")
+                check("legacy version serves with empty delegation set",
+                      st == 200 and body.get("delegations") == []
+                      and body["records"][0]["name"] == "legacy.lab.test", json.dumps(body)[:200])
+                r = dns_query("legacy.lab.test", dnsproto.QTYPE_A, SLAVE3_DNS_PORT)
+                check("legacy record answers A", r["rcode"] == 0
+                      and any(a["value"] == "10.5.5.5" for a in r["answers"]), json.dumps(r))
+                r = dns_query("bench.lab.test", dnsproto.QTYPE_A, SLAVE3_DNS_PORT)
+                check("legacy version: no referral, plain NXDOMAIN",
+                      r["rcode"] == dnsproto.RCODE_NXDOMAIN and not r["additional"], json.dumps(r))
+            finally:
+                slave3.stop()
+        finally:
+            legacy.stop()
 
     finally:
         slave.stop()

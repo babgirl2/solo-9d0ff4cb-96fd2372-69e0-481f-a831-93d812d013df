@@ -47,12 +47,25 @@ SOA_TIMERS = {"refresh": 7200, "retry": 3600, "expire": 1209600, "minimum": 300}
 class ZoneData:
     """One immutable, internally consistent zone version."""
 
-    __slots__ = ("serial", "soa", "records")
+    __slots__ = ("serial", "soa", "records", "delegations")
 
-    def __init__(self, serial: int, soa: dict, records: dict):
+    def __init__(self, serial: int, soa: dict, records: dict, delegations: dict):
         self.serial = serial
         self.soa = soa
         self.records = records  # {fqdn: (ip, ttl)}
+        # {cut: {"ns": [{"name", "ttl"}], "glue": [{"name", "ip", "ttl"}]}}
+        self.delegations = delegations
+
+    def delegation_for(self, name: str):
+        """Longest matching delegation cut for `name`, or (None, None)."""
+        best_cut = None
+        for cut in self.delegations:
+            if name == cut or name.endswith("." + cut):
+                if best_cut is None or len(cut) > len(best_cut):
+                    best_cut = cut
+        if best_cut is None:
+            return None, None
+        return best_cut, self.delegations[best_cut]
 
 
 class SlaveState:
@@ -123,7 +136,18 @@ def load_persisted() -> Optional[ZoneData]:
 
 def _zone_from_snapshot(snap: dict) -> ZoneData:
     records = {r["name"]: (r["ip"], int(r["ttl"])) for r in snap["records"]}
-    return ZoneData(snap["serial"], dict(snap["soa"]), records)
+    delegations = {}
+    # Snapshots written by older masters carry no "delegations" key: treat
+    # such a version as having an empty delegation set.
+    for d in snap.get("delegations", []):
+        delegations[d["cut"]] = {
+            "ns": [{"name": str(n["name"]), "ttl": int(n["ttl"])} for n in d["ns"]],
+            "glue": [
+                {"name": str(g["name"]), "ip": str(g["ip"]), "ttl": int(g["ttl"])}
+                for g in d["glue"]
+            ],
+        }
+    return ZoneData(snap["serial"], dict(snap["soa"]), records, delegations)
 
 
 # --------------------------------------------------------------------------
@@ -140,7 +164,12 @@ def verify_snapshot(snap: dict) -> None:
         raise ValueError(f"snapshot is for zone {snap['zone']!r}, not {ZONE!r}")
     if not isinstance(snap["serial"], int) or snap["serial"] < 1:
         raise ValueError("bad serial")
-    payload = {k: snap[k] for k in ("zone", "serial", "soa", "records")}
+    # "delegations" is absent in snapshots from older masters; hash over
+    # exactly the keys the producing master signed.
+    payload_keys = ("zone", "serial", "soa", "records")
+    if "delegations" in snap:
+        payload_keys = ("zone", "serial", "soa", "records", "delegations")
+    payload = {k: snap[k] for k in payload_keys}
     digest = hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()
     if digest != snap["sha256"]:
         raise ValueError("sha256 mismatch")
@@ -149,6 +178,7 @@ def verify_snapshot(snap: dict) -> None:
         raise ValueError("SOA serial does not match zone serial")
     if not isinstance(snap["records"], list):
         raise ValueError("records is not a list")
+    record_names = set()
     for r in snap["records"]:
         name = str(r["name"]).rstrip(".").lower()
         if name != ZONE and not name.endswith("." + ZONE):
@@ -157,6 +187,53 @@ def verify_snapshot(snap: dict) -> None:
         ttl = int(r["ttl"])
         if not (0 <= ttl <= 2**31 - 1):
             raise ValueError(f"bad ttl {ttl}")
+        record_names.add(name)
+    delegations = snap.get("delegations", [])
+    if not isinstance(delegations, list):
+        raise ValueError("delegations is not a list")
+    cuts = set()
+    for d in delegations:
+        cut = str(d["cut"]).rstrip(".").lower()
+        if cut == ZONE or not cut.endswith("." + ZONE):
+            raise ValueError(f"delegation cut {cut!r} is not a proper subname")
+        if cut in cuts:
+            raise ValueError(f"duplicate delegation cut {cut!r}")
+        cuts.add(cut)
+        ns_list, glue_list = d.get("ns"), d.get("glue")
+        if not isinstance(ns_list, list) or not ns_list:
+            raise ValueError(f"delegation {cut!r} needs at least one NS")
+        for ns in ns_list:
+            n = str(ns["name"]).rstrip(".").lower()
+            if not n or int(ns["ttl"]) < 0:
+                raise ValueError(f"bad NS entry at cut {cut!r}")
+        if not isinstance(glue_list, list):
+            raise ValueError(f"glue at cut {cut!r} is not a list")
+        glue_names = set()
+        for g in glue_list:
+            gname = str(g["name"]).rstrip(".").lower()
+            ipaddress.IPv4Address(g["ip"])
+            if not (0 <= int(g["ttl"]) <= 2**31 - 1):
+                raise ValueError(f"bad glue ttl at cut {cut!r}")
+            if not (gname == cut or gname.endswith("." + cut)):
+                raise ValueError(f"glue {gname!r} out of bailiwick of {cut!r}")
+            glue_names.add(gname)
+        in_bailiwick = {
+            str(ns["name"]).rstrip(".").lower()
+            for ns in ns_list
+            if str(ns["name"]).rstrip(".").lower() == cut
+            or str(ns["name"]).rstrip(".").lower().endswith("." + cut)
+        }
+        missing = in_bailiwick - glue_names
+        if missing:
+            raise ValueError(f"cut {cut!r}: missing glue for {sorted(missing)}")
+    # A consistent version can never contain both a delegation and a plain
+    # A record at or beneath the same cut.
+    for cut in cuts:
+        for n in record_names:
+            if n == cut or n.endswith("." + cut):
+                raise ValueError(
+                    f"record {n!r} conflicts with delegation cut {cut!r}"
+                )
 
 
 def apply_snapshot(snap: dict) -> tuple[bool, str]:
@@ -303,8 +380,9 @@ async def lifespan(app: FastAPI):
 app = FastAPI(
     title="lab.test DNS slave",
     description="Pulls snapshots from the master and answers A/SOA/NXDOMAIN "
-    "over UDP. Only complete, newer versions are applied.",
-    version="1.0.0",
+    "plus NS referrals for delegated cuts over UDP. Only complete, newer "
+    "versions are applied.",
+    version="1.1.0",
     lifespan=lifespan,
 )
 
@@ -322,6 +400,7 @@ def status() -> dict:
         "serving": zone is not None,
         "serial": zone.serial if zone else None,
         "records": len(zone.records) if zone else 0,
+        "delegations": len(zone.delegations) if zone else 0,
         "zone": ZONE,
         "master_url": MASTER_URL,
         "dns_port": DNS_PORT,
@@ -344,6 +423,10 @@ def zone_dump() -> dict:
         "records": [
             {"name": n, "ip": ip, "ttl": ttl}
             for n, (ip, ttl) in sorted(zone.records.items())
+        ],
+        "delegations": [
+            {"cut": cut, **zone.delegations[cut]}
+            for cut in sorted(zone.delegations)
         ],
     }
 

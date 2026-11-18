@@ -13,6 +13,7 @@ import struct
 from typing import Optional
 
 QTYPE_A = 1
+QTYPE_NS = 2
 QTYPE_SOA = 6
 QTYPE_ANY = 255
 QCLASS_IN = 1
@@ -103,6 +104,15 @@ class Query:
         self.question_bytes = data[12:offset + 4]
 
 
+def rr_ns(name: str, ttl: int, nsdname: str) -> bytes:
+    rdata = encode_name(nsdname)
+    return (
+        encode_name(name)
+        + struct.pack("!HHIH", QTYPE_NS, QCLASS_IN, ttl, len(rdata))
+        + rdata
+    )
+
+
 def rr_a(name: str, ttl: int, ip: str) -> bytes:
     rdata = bytes(int(part) for part in ip.split("."))
     return (
@@ -133,16 +143,30 @@ def rr_soa(name: str, soa: dict) -> bytes:
     )
 
 
-def build_response(query: Query, rcode: int, answers=(), authorities=(), aa: bool = True) -> bytes:
+def build_response(
+    query: Query,
+    rcode: int,
+    answers=(),
+    authorities=(),
+    additionals=(),
+    aa: bool = True,
+) -> bytes:
     flags = FLAG_QR | (rcode & 0xF)
     if query.rd:
         flags |= FLAG_RD
     if aa:
         flags |= FLAG_AA
     header = struct.pack(
-        "!HHHHHH", query.xid, flags, 1, len(answers), len(authorities), 0
+        "!HHHHHH", query.xid, flags, 1, len(answers), len(authorities),
+        len(additionals),
     )
-    return header + query.question_bytes + b"".join(answers) + b"".join(authorities)
+    return (
+        header
+        + query.question_bytes
+        + b"".join(answers)
+        + b"".join(authorities)
+        + b"".join(additionals)
+    )
 
 
 def formerr(data: bytes) -> Optional[bytes]:
@@ -160,9 +184,14 @@ def answer(query: Query, zone, apex: str) -> bytes:
     """Build an authoritative answer for `query` from `zone`.
 
     `zone` is either None (no version loaded yet -> SERVFAIL) or an object
-    with attributes: serial (int), soa (dict), records ({fqdn: (ip, ttl)}).
-    Every response is built from exactly one zone object, so the records and
+    with attributes: serial (int), soa (dict), records ({fqdn: (ip, ttl)})
+    and delegations ({cut: {"ns": [...], "glue": [...]}}). Every response is
+    built from exactly one zone object, so the NS referral, glue records and
     the SOA in a single answer always belong to the same version.
+
+    A name at or below a delegation cut is no longer in this zone's bailiwick:
+    we answer with a non-AA referral (NS in authority, in-bailiwick glue in
+    additional) instead of a parent-side A record or NXDOMAIN.
     """
     if query.qclass != QCLASS_IN:
         return build_response(query, RCODE_REFUSED, aa=False)
@@ -172,6 +201,19 @@ def answer(query: Query, zone, apex: str) -> bytes:
     if zone is None:
         # Never synced: must report unavailable rather than guess.
         return build_response(query, RCODE_SERVFAIL, aa=False)
+
+    cut, deleg = zone.delegation_for(name)
+    if deleg is not None:
+        # The cut and everything beneath it belongs to the child zone:
+        # refer the resolver there. Never answer with parent A / NXDOMAIN.
+        authorities = [rr_ns(cut, int(ns["ttl"]), ns["name"]) for ns in deleg["ns"]]
+        additionals = [
+            rr_a(g["name"], int(g["ttl"]), g["ip"]) for g in deleg["glue"]
+        ]
+        return build_response(
+            query, RCODE_NOERROR,
+            authorities=authorities, additionals=additionals, aa=False,
+        )
 
     rec = zone.records.get(name)
     is_apex = name == apex
